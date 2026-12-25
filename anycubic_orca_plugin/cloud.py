@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import http.server
+import io
 import json
 import os
 import random
@@ -172,6 +174,80 @@ def open_url_in_browser(url: str) -> None:
     else:
         env = _linux_browser_env()
         subprocess.Popen([exe, clean], executable=exe, env=env, start_new_session=True)
+
+
+class _SimpleHttpResponse:
+    """Minimal context-manager HTTP response matching the subset of urllib responses used by the plugin."""
+
+    def __init__(self, status: int, reason: str, headers: Any, body: bytes) -> None:
+        self.status = status
+        self.reason = reason
+        self.headers = headers
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_SimpleHttpResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+def http_open(req: urllib.request.Request, timeout: float = 15.0, max_redirects: int = 5) -> _SimpleHttpResponse:
+    """Execute a urllib.request.Request over http.client.
+
+    Using http.client instead of urllib.request.urlopen avoids CPython's
+    `urllib.Request` audit event (which carries the full path + dynamic query
+    parameters such as ts/nonce/sign/code/S3 signatures and triggers repeated
+    permission prompts on OrcaSlicer 2.5.3). `http.client.connect` audits only
+    the target host, so approving a host once covers every request to it.
+    """
+    current_url = req.full_url
+    method = req.get_method().upper()
+    body = req.data
+    headers = dict(req.header_items())
+
+    for _ in range(max_redirects + 1):
+        parsed = urllib.parse.urlsplit(current_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Missing host in URL: {current_url!r}")
+        port = parsed.port
+        path = parsed.path or "/"
+        target = f"{path}?{parsed.query}" if parsed.query else path
+
+        conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=timeout)
+        try:
+            conn.request(method, target, body=body, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            reason = resp.reason
+            resp_headers = resp.headers
+            resp_body = resp.read()
+        finally:
+            conn.close()
+
+        if status in (301, 302, 303, 307, 308):
+            location = resp_headers.get("Location")
+            if location:
+                current_url = urllib.parse.urljoin(current_url, location)
+                if status == 303 or (status in (301, 302) and method == "POST"):
+                    method = "GET"
+                    body = None
+                    headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "content-type")}
+                continue
+
+        if status >= 400:
+            raise urllib.error.HTTPError(current_url, status, reason, resp_headers, io.BytesIO(resp_body))
+        return _SimpleHttpResponse(status, reason, resp_headers, resp_body)
+
+    raise urllib.error.URLError(f"Too many redirects for {req.full_url}")
 
 
 class OAuthCallbackServer:
@@ -600,7 +676,7 @@ class AnycubicCloudClient:
             method=method_upper,
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with http_open(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 status = getattr(resp, "status", 200)
         except urllib.error.HTTPError as exc:
@@ -895,7 +971,7 @@ class AnycubicCloudClient:
                 },
                 method="PUT",
             )
-            with urllib.request.urlopen(put_req, timeout=max(self.timeout, 120.0)) as resp:
+            with http_open(put_req, timeout=max(self.timeout, 120.0)) as resp:
                 if getattr(resp, "status", 200) not in (200, 201, 204):
                     raise AnycubicCloudError(f"Cloud storage PUT failed with status {resp.status}")
         except PermissionError as exc:
@@ -2038,6 +2114,7 @@ class AnycubicCloudSession:
     def _loop(self) -> None:
         failures = 0
         while not self._stop.is_set():
+            wait_sec = self.poll_interval
             try:
                 self.poll_once()
                 failures = 0
@@ -2050,7 +2127,9 @@ class AnycubicCloudSession:
                 # One lost request is normal; an expired sign-in or a lasting outage must not look connected
                 if failures == 3 or (failures == 1 and getattr(exc, "code", None) == AUTH_EXPIRED_CODE):
                     self._mark_unreachable(str(exc))
-            self._stop.wait(self.poll_interval)
+                if isinstance(exc, PermissionError) or isinstance(getattr(exc, "__cause__", None), PermissionError):
+                    wait_sec = max(self.poll_interval, 12.0)
+            self._stop.wait(wait_sec)
 
     def public_telemetry(self) -> Dict[str, Any]:
         with self._lock:

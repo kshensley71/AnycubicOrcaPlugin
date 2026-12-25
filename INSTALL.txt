@@ -1,4 +1,4 @@
-Anycubic OrcaSlicer Plugin 2.0.14 - installation guide (Windows)
+Anycubic OrcaSlicer Plugin 2.0.15 - installation guide (Windows)
 ===============================================================
 
 Requirements: OrcaSlicer 2.5.3 or newer (with Python plugin support).

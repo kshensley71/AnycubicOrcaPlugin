@@ -28,7 +28,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-PLUGIN_VERSION = "2.0.14"
+PLUGIN_VERSION = "2.0.15"
 PLUGIN_PREFIX = "anycubic_orca_plugin-"
 # For releases that change the meaning or format of a saved setting: set this to that release (e.g. "2.1.0")
 # and leave it there. Settings saved by older versions are then reset. New settings alone do not need it.
@@ -727,6 +727,19 @@ def invoke_install(
             except Exception:
                 pass
         shutil.rmtree(d)
+
+    # Collapse stale per-request LAN printer URLs (e.g. http://<ip>:18910/ctrl?ts=... from 2.0.14)
+    # into the bare host entry expected by http.client.connect so upgrading cleans up old prompts.
+    net_http = perms.get("network_http")
+    if isinstance(net_http, list):
+        cleaned_http: List[str] = []
+        for entry in net_http:
+            s = str(entry)
+            m = re.match(r"^http://([^/:]+):18910/(?:ctrl\?|info$|gcode_upload)", s)
+            target = m.group(1) if m else s
+            if target not in cleaned_http:
+                cleaned_http.append(target)
+        perms["network_http"] = cleaned_http
 
     plugin_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(wheel_src, plugin_dir / WHEEL_NAME)

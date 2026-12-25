@@ -1,4 +1,4 @@
-Anycubic OrcaSlicer Plugin 2.0.14 - installation guide (Linux)
+Anycubic OrcaSlicer Plugin 2.0.15 - installation guide (Linux)
 ==============================================================
 
 Requirements:
@@ -9,8 +9,8 @@ Requirements:
 INSTALL
 1. Close OrcaSlicer.
 2. Extract the archive to any folder:
-     tar -xzf AnycubicOrcaPlugin-2.0.14-linux.tar.gz
-     cd AnycubicOrcaPlugin-2.0.14-linux
+     tar -xzf AnycubicOrcaPlugin-2.0.15-linux.tar.gz
+     cd AnycubicOrcaPlugin-2.0.15-linux
 3. Run the installer:
      ./install-linux.sh
    (If you use the Flatpak version alongside a native/AppImage install, pass

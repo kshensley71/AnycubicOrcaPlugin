@@ -16,7 +16,7 @@ import unittest
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-WHEEL_PATH = ROOT / "dist" / "anycubic_orca_plugin-2.0.14-py3-none-any.whl"
+WHEEL_PATH = ROOT / "dist" / "anycubic_orca_plugin-2.0.15-py3-none-any.whl"
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -130,7 +130,7 @@ class TestWheelFormatMatchesPluginFsUtils(unittest.TestCase):
 
             meta = zf.read(f"{di}/METADATA").decode("utf-8")
             self.assertIn("Name: anycubic-orca-plugin", meta)
-            self.assertIn("Version: 2.0.14", meta)
+            self.assertIn("Version: 2.0.15", meta)
 
             wheel = zf.read(f"{di}/WHEEL").decode("utf-8")
             self.assertIn("Wheel-Version: 1.0", wheel)
@@ -598,7 +598,7 @@ class TestCloudUploadAndWorkbenchFlow(unittest.TestCase):
 
         client = AnycubicCloudClient(token="tok-123", region="en")
         progress_events = []
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("anycubic_orca_plugin.cloud.http_open", side_effect=fake_urlopen):
             res = client.upload_and_print_bytes(
                 printer_id=12345,
                 filename="benchy.gcode",
@@ -702,7 +702,7 @@ class TestCloudUploadAndWorkbenchFlow(unittest.TestCase):
         page = AnycubicWorkbenchPage()
         page.on_load()
         try:
-            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with mock.patch("anycubic_orca_plugin.cloud.http_open", side_effect=fake_urlopen):
                 state = agent.login_cloud_oauth("acnext://login?code=CODE_987&state=abc", region="en")
             self.assertTrue(state["configured"])
             self.assertEqual(state["user_name"], "KobraMaker")
@@ -758,7 +758,7 @@ class TestCloudUploadAndWorkbenchFlow(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         try:
-            with mock.patch("urllib.request.urlopen", side_effect=fake_cloud_urlopen):
+            with mock.patch("anycubic_orca_plugin.cloud.http_open", side_effect=fake_cloud_urlopen):
                 started = agent.start_browser_oauth_login(
                     region="en",
                     on_status=lambda ev: events.append(ev),
@@ -1000,7 +1000,7 @@ class TestCloudUploadAndWorkbenchFlow(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         client = AnycubicCloudClient(token="tok-123", region="en")
-        with mock.patch("urllib.request.urlopen", side_effect=fake_fallback):
+        with mock.patch("anycubic_orca_plugin.cloud.http_open", side_effect=fake_fallback):
             res = client.start_print(100001, 200002, ams_box_mapping=mapped)
         self.assertEqual(res, {"task_id": 77})
         self.assertEqual(len(seen_urls), 2)
@@ -1061,7 +1061,7 @@ class TestCloudUploadAndWorkbenchFlow(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {url}")
 
         client = AnycubicCloudClient(token="tok-cam", region="en")
-        with mock.patch("urllib.request.urlopen", side_effect=fake_cam_api):
+        with mock.patch("anycubic_orca_plugin.cloud.http_open", side_effect=fake_cam_api):
             creds = client.get_camera_credentials(100001)
         self.assertEqual(creds["provider"], "aws_kvs")
         self.assertEqual(creds["channel_name"], "ac_kvs_channel_abc123")
@@ -2012,6 +2012,90 @@ class TestLinuxSupport(unittest.TestCase):
                     self.assertEqual(members[key].mode & 0o777, 0o755, f"{name} must be executable")
             self.assertIn(f"{top}/dist/{WHEEL_PATH.name}", members)
             self.assertIn(f"{top}/profiles/Anycubic.json", members)
+
+    def test_http_open_audits_host_only_not_dynamic_query_urls(self):
+        import http.server
+        import threading
+        import urllib.request
+        from anycubic_orca_plugin.cloud import http_open
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+
+        seen_urllib = []
+        seen_hosts = []
+
+        def _hook(event, args):
+            if event == "urllib.Request":
+                seen_urllib.append(args)
+            elif event == "http.client.connect":
+                seen_hosts.append(args[1])
+
+        # Audit hooks cannot be removed, so gate recording on a local flag
+        active = True
+
+        def _guarded_hook(event, args):
+            if active:
+                _hook(event, args)
+
+        sys.addaudithook(_guarded_hook)
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/ctrl?ts=1798164278484&nonce=CBUVON&sign=deadbeef&did=orca-plugin",
+                data=b"",
+                headers={"Content-Length": "0"},
+                method="POST",
+            )
+            with http_open(req, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
+        finally:
+            active = False
+            srv.server_close()
+
+        self.assertEqual(seen_urllib, [], "http_open must never trigger urllib.Request with full query URLs")
+        self.assertEqual(seen_hosts, ["127.0.0.1"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux installer")
+    def test_linux_upgrade_collapses_stale_ctrl_url_grants(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_orca = pathlib.Path(td) / "OrcaSlicer"
+            old_dir = fake_orca / "orca_plugins" / "anycubic_orca_plugin-2.0.14-py3-none-any.whl"
+            old_dir.mkdir(parents=True)
+            (old_dir / ".install_state.json").write_text(
+                json.dumps({
+                    "permissions": {
+                        "network_http": [
+                            "https://cloud-universe.anycubic.com",
+                            "http://192.168.86.45:18910/info",
+                            "http://192.168.86.45:18910/ctrl?ts=1&nonce=a&sign=x&did=orca-plugin",
+                            "http://192.168.86.45:18910/ctrl?ts=2&nonce=b&sign=y&did=orca-plugin",
+                        ],
+                        "threading": True,
+                    }
+                }),
+                encoding="utf-8",
+            )
+            r = self._run_linux_installer("--orca-data-dir", str(fake_orca), "--skip-profiles")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            state = json.loads(
+                (fake_orca / "orca_plugins" / WHEEL_PATH.name / ".install_state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                state["permissions"]["network_http"],
+                ["https://cloud-universe.anycubic.com", "192.168.86.45"],
+            )
 
 
 if __name__ == "__main__":

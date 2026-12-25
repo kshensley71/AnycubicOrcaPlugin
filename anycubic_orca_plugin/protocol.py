@@ -25,7 +25,7 @@ if _VENDOR_DIR not in sys.path:
 import pyaes  # noqa: E402
 import paho.mqtt.client as mqtt  # noqa: E402
 
-from .cloud import CALIBRATIONS, parse_assist_settings  # noqa: E402
+from .cloud import CALIBRATIONS, http_open, parse_assist_settings  # noqa: E402
 
 PRINTER_HTTP_PORT = 18910
 PRINTER_MQTT_PORT = 9883
@@ -116,7 +116,7 @@ def probe_printer_info(ip: str, timeout: float = 3.0) -> Dict[str, Any]:
         f"http://{ip}:{PRINTER_HTTP_PORT}/info",
         headers={"User-Agent": CLIENT_USER_AGENT},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with http_open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
@@ -142,7 +142,7 @@ def fetch_lan_credentials(ip: str, timeout: float = 4.0) -> Tuple[Dict[str, Any]
         headers={"Content-Length": "0", "User-Agent": CLIENT_USER_AGENT},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with http_open(req, timeout=timeout) as resp:
         res = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
     data = res.get("data") or {}
@@ -334,6 +334,11 @@ class AnycubicLanSession:
                     self.telemetry["device_id"] = self.device_id
                     self.telemetry["firmware"] = str(info.get("firmwareVersion") or info.get("version") or "")
                     self.telemetry["cn"] = str(info.get("cn") or "")
+            except PermissionError as exc:
+                if self.on_connect_cb:
+                    self.on_connect_cb(False, self.device_id or self.ip, str(exc))
+                self._stop_event.wait(12.0)
+                continue
             except Exception as exc:
                 if self.on_connect_cb:
                     self.on_connect_cb(False, self.device_id or self.ip, str(exc))
@@ -360,6 +365,12 @@ class AnycubicLanSession:
 
                 while not self._stop_event.wait(2.5):
                     self.query_all()
+            except PermissionError as exc:
+                with self._lock:
+                    self.telemetry["connected"] = False
+                if self.on_connect_cb:
+                    self.on_connect_cb(False, self.device_id, str(exc))
+                self._stop_event.wait(12.0)
             except Exception as exc:
                 with self._lock:
                     self.telemetry["connected"] = False
@@ -920,7 +931,7 @@ class AnycubicLanSession:
         if progress_cb:
             progress_cb(15)
         req = urllib.request.Request(upload_url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with http_open(req, timeout=120) as resp:
             resp_text = resp.read().decode("utf-8", errors="ignore")
         if progress_cb:
             progress_cb(100)
