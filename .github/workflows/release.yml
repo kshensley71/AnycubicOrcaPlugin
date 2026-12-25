@@ -1,0 +1,62 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.14)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and release archives
+        run: python3 build_wheel.py
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG_NAME#v}"
+          NOTES=$(cat <<EOF
+          ## Anycubic Plugin for OrcaSlicer 2.5+ (${TAG_NAME})
+
+          ### Downloads
+          - **Linux (\`AnycubicOrcaPlugin-${VERSION}-linux.tar.gz\`)** — AppImage, native packages, and Flatpak (\`com.orcaslicer.OrcaSlicer\` / \`io.github.softfever.OrcaSlicer\`). Extract and run \`./install-linux.sh\` (see \`INSTALL-LINUX.txt\`).
+          - **Windows (\`AnycubicOrcaPlugin-${VERSION}.zip\`)** — Extract and run \`Install-AnycubicPlugin.bat\` (see \`INSTALL.txt\`).
+          - **Wheel only (\`anycubic_orca_plugin-${VERSION}-py3-none-any.whl\`)** — For manual install via OrcaSlicer's plugin manager (note: Cloud sign-in requires the \`acnext://\` URI handler installed by the platform installers).
+          EOF
+          )
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" --clobber \
+              "dist/AnycubicOrcaPlugin-${VERSION}-linux.tar.gz" \
+              "dist/AnycubicOrcaPlugin-${VERSION}.zip" \
+              "dist/anycubic_orca_plugin-${VERSION}-py3-none-any.whl"
+          else
+            gh release create "${TAG_NAME}" \
+              --title "${TAG_NAME} (Windows & Linux)" \
+              --notes "${NOTES}" \
+              "dist/AnycubicOrcaPlugin-${VERSION}-linux.tar.gz" \
+              "dist/AnycubicOrcaPlugin-${VERSION}.zip" \
+              "dist/anycubic_orca_plugin-${VERSION}-py3-none-any.whl"
+          fi
