@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Build the OrcaSlicer 2.5+ plugin wheel (.whl) and the Windows release ZIP.
+"""Build the OrcaSlicer 2.5+ plugin wheel (.whl) and the Windows & Linux release archives.
 
 Usage:
-    python build_wheel.py                 # dist/<wheel>.whl + dist/AnycubicOrcaPlugin-<ver>.zip
+    python build_wheel.py                 # dist/<wheel>.whl + Windows .zip + Linux .tar.gz
     python build_wheel.py --wheel-only    # only the wheel
+    python build_wheel.py --linux-only    # wheel + Linux .tar.gz
+    python build_wheel.py --windows-only  # wheel + Windows .zip
 
 Optional: set ANYCUBIC_PROFILES_SRC to an OrcaSlicer `resources/profiles` folder to
 re-export the Anycubic profile pack into ./profiles before building.
@@ -19,6 +21,7 @@ import pathlib
 import re
 import shutil
 import sys
+import tarfile
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -50,6 +53,21 @@ RELEASE_FILES = (
     "anycubic_oauth_bridge.vbs",
     "INSTALL.txt",
 )
+
+LINUX_RELEASE_FILES = (
+    "install-linux.sh",
+    "uninstall-linux.sh",
+    "install_linux.py",
+    "anycubic_oauth_bridge.py",
+    "INSTALL-LINUX.txt",
+)
+
+LINUX_EXECUTABLE_FILES = frozenset({
+    "install-linux.sh",
+    "uninstall-linux.sh",
+    "install_linux.py",
+    "anycubic_oauth_bridge.py",
+})
 
 
 def sha256_record(data: bytes) -> str:
@@ -154,6 +172,13 @@ def check_installer_version() -> None:
         raise SystemExit(
             f"Install-AnycubicPlugin.ps1 has $PluginVersion={found}, but the package version is {VERSION}."
         )
+    linux_inst = (ROOT / "install_linux.py").read_text(encoding="utf-8")
+    m_lin = re.search(r'^PLUGIN_VERSION\s*=\s*"([^"]+)"', linux_inst, re.M)
+    if not m_lin or m_lin.group(1) != VERSION:
+        found = m_lin.group(1) if m_lin else "?"
+        raise SystemExit(
+            f"install_linux.py has PLUGIN_VERSION={found}, but the package version is {VERSION}."
+        )
 
 
 def build_release_zip(whl: pathlib.Path) -> pathlib.Path:
@@ -170,16 +195,47 @@ def build_release_zip(whl: pathlib.Path) -> pathlib.Path:
     return zip_path
 
 
+def build_linux_release_tarball(whl: pathlib.Path) -> pathlib.Path:
+    """Linux release archive (.tar.gz): Linux installers + wheel + profile pack with executable modes."""
+    top = f"AnycubicOrcaPlugin-{VERSION}-linux"
+    tar_path = ROOT / "dist" / f"{top}.tar.gz"
+
+    def _add_file(tf: tarfile.TarFile, src: pathlib.Path, arcname: str, executable: bool = False) -> None:
+        info = tf.gettarinfo(str(src), arcname=arcname)
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        info.mode = 0o755 if executable else 0o644
+        with src.open("rb") as fh:
+            tf.addfile(info, fh)
+
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for name in LINUX_RELEASE_FILES:
+            _add_file(tf, ROOT / name, f"{top}/{name}", executable=(name in LINUX_EXECUTABLE_FILES))
+        _add_file(tf, whl, f"{top}/dist/{whl.name}", executable=False)
+        for path in sorted((ROOT / "profiles").rglob("*")):
+            if path.is_file():
+                _add_file(tf, path, f"{top}/{path.relative_to(ROOT).as_posix()}", executable=False)
+    return tar_path
+
+
 def main() -> None:
+    args = set(sys.argv[1:])
     check_installer_version()
     n_prof = export_stock_compatible_profiles()
     if n_prof >= 0:
         print(f"Exported Anycubic profile pack ({n_prof} LAN machines bound to printer_agent='anycubic')")
     whl = build_wheel()
     print(f"Built wheel: {whl} ({whl.stat().st_size:,} bytes)")
-    if "--wheel-only" not in sys.argv[1:]:
+    if "--wheel-only" in args:
+        return
+    if "--linux-only" not in args:
         z = build_release_zip(whl)
-        print(f"Built release: {z} ({z.stat().st_size:,} bytes)")
+        print(f"Built Windows release: {z} ({z.stat().st_size:,} bytes)")
+    if "--windows-only" not in args:
+        t = build_linux_release_tarball(whl)
+        print(f"Built Linux release: {t} ({t.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

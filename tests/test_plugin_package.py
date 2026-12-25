@@ -328,6 +328,7 @@ class TestProtocolAndAgentLogic(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
 
+    @unittest.skipUnless(sys.platform == "win32", "PowerShell installer")
     def test_powershell_installer_and_uninstaller_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             fake_orca = pathlib.Path(td) / "OrcaSlicer"
@@ -1610,6 +1611,407 @@ class TestCloudControl(unittest.TestCase):
             sess._loop()
         self.assertFalse(seen[0]["connected"])
         self.assertEqual(seen[0]["last_error"], "Login expired")
+
+
+class TestLinuxSupport(unittest.TestCase):
+    @staticmethod
+    def _run_linux_installer(*args):
+        sh = ROOT / "install-linux.sh"
+        return subprocess.run(
+            [str(sh), "--force", *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    @staticmethod
+    def _run_linux_uninstaller(*args):
+        sh = ROOT / "uninstall-linux.sh"
+        return subprocess.run(
+            [str(sh), "--force", *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_linux_appimage_browser_env_scrubbing(self):
+        import os
+        from anycubic_orca_plugin import cloud
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(cloud._linux_browser_env())
+
+        appimage_env = {
+            "PATH": "/usr/bin:/bin",
+            "APPIMAGE": "/home/user/OrcaSlicer.AppImage",
+            "APPDIR": "/tmp/.mount_Orca123",
+            "LD_LIBRARY_PATH": "/tmp/.mount_Orca123/usr/lib",
+            "LD_PRELOAD": "/tmp/.mount_Orca123/preload.so",
+            "UNION_PRELOAD": "/tmp/.mount_Orca123",
+            "PYTHONHOME": "/tmp/.mount_Orca123/usr",
+            "PYTHONPATH": "/tmp/.mount_Orca123/usr/lib/python3.12",
+            "ORIG_LD_LIBRARY_PATH": "/opt/custom/lib",
+        }
+        with mock.patch.dict(os.environ, appimage_env, clear=True):
+            cleaned = cloud._linux_browser_env()
+            self.assertIsNotNone(cleaned)
+            for key in ("APPIMAGE", "APPDIR", "LD_PRELOAD", "UNION_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
+                self.assertNotIn(key, cleaned)
+            self.assertEqual(cleaned["LD_LIBRARY_PATH"], "/opt/custom/lib")
+
+            with mock.patch.object(cloud.sys, "platform", "linux"), mock.patch("subprocess.Popen") as popen_mock:
+                cloud.open_url_in_browser("https://uc.makeronline.com/login/oauth/authorize")
+                popen_mock.assert_called_once()
+                pos_args, kwargs = popen_mock.call_args
+                self.assertEqual(pos_args[0], ["xdg-open", "https://uc.makeronline.com/login/oauth/authorize"])
+                self.assertEqual(kwargs["executable"], "xdg-open")
+                self.assertTrue(kwargs["start_new_session"])
+                self.assertNotIn("APPIMAGE", kwargs["env"])
+                self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/opt/custom/lib")
+
+    def test_linux_flatpak_and_datadir_detection(self):
+        import install_linux
+
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td)
+            xdg_cfg = home / ".config"
+
+            # Neither exists -> defaults to XDG config dir
+            chosen, others = install_linux.detect_orca_data_dir(xdg_config_home=xdg_cfg, home=home)
+            self.assertEqual(chosen, xdg_cfg / "OrcaSlicer")
+            self.assertEqual(others, [])
+
+            # Only Flatpak exists -> auto-detected
+            fp_dir = home / ".var" / "app" / "com.orcaslicer.OrcaSlicer" / "config" / "OrcaSlicer"
+            fp_dir.mkdir(parents=True)
+            chosen, others = install_linux.detect_orca_data_dir(xdg_config_home=xdg_cfg, home=home)
+            self.assertEqual(chosen, fp_dir)
+            self.assertEqual(others, [])
+
+            # Both exist; Flatpak has OrcaSlicer.conf, native does not -> Flatpak chosen
+            std_dir = xdg_cfg / "OrcaSlicer"
+            std_dir.mkdir(parents=True)
+            (fp_dir / "OrcaSlicer.conf").write_text("{}", encoding="utf-8")
+            chosen, others = install_linux.detect_orca_data_dir(xdg_config_home=xdg_cfg, home=home)
+            self.assertEqual(chosen, fp_dir)
+            self.assertEqual(others, [std_dir])
+
+            # Both have OrcaSlicer.conf -> native preferred, --flatpak selects Flatpak
+            (std_dir / "OrcaSlicer.conf").write_text("{}", encoding="utf-8")
+            chosen, others = install_linux.detect_orca_data_dir(xdg_config_home=xdg_cfg, home=home)
+            self.assertEqual(chosen, std_dir)
+            self.assertEqual(others, [fp_dir])
+
+            chosen_fp, _ = install_linux.detect_orca_data_dir(use_flatpak=True, xdg_config_home=xdg_cfg, home=home)
+            self.assertEqual(chosen_fp, fp_dir)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux installer")
+    def test_linux_installer_and_uninstaller_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_orca = pathlib.Path(td) / "OrcaSlicer"
+            (fake_orca / "system" / "Anycubic").mkdir(parents=True)
+            orig_json = fake_orca / "system" / "Anycubic.json"
+            orig_json.write_text('{"version":"old"}', encoding="utf-8")
+            orig_marker = fake_orca / "system" / "Anycubic" / "original.txt"
+            orig_marker.write_text("stock", encoding="utf-8")
+            conf = fake_orca / "OrcaSlicer.conf"
+            orig_conf = '{\n    "app": {\n        "use_printer_agents": false,\n        "last_print_action": "export_gcode"\n    }\n}\n'
+            conf.write_text(orig_conf, encoding="utf-8")
+
+            # Leftover of an older plugin version must be replaced, keeping granted permissions
+            old_dir = fake_orca / "orca_plugins" / "anycubic_orca_plugin-2.0.7-py3-none-any.whl"
+            old_dir.mkdir(parents=True)
+            (old_dir / ".install_state.json").write_text(json.dumps({"permissions": {"threading": True}}), encoding="utf-8")
+
+            # Install twice: second run must not overwrite the first backup
+            for _ in range(2):
+                r1 = self._run_linux_installer("--orca-data-dir", str(fake_orca))
+                self.assertEqual(r1.returncode, 0, f"Install failed: {r1.stdout}\n{r1.stderr}")
+
+            plug_dir = fake_orca / "orca_plugins" / WHEEL_PATH.name
+            self.assertTrue((plug_dir / WHEEL_PATH.name).is_file())
+            self.assertFalse(old_dir.exists())
+            state = json.loads((plug_dir / ".install_state.json").read_text(encoding="utf-8"))
+            self.assertTrue(state["enabled"])
+            self.assertEqual(state["plugin_name"], "anycubic-orca-plugin")
+            self.assertTrue(state["permissions"]["threading"])
+            self.assertIn('"use_printer_agents": true', conf.read_text(encoding="utf-8"))
+            self.assertIn('"last_print_action": "print_plate"', conf.read_text(encoding="utf-8"))
+
+            k4 = json.loads((fake_orca / "system" / "Anycubic" / "machine" / "Anycubic Kobra 4 0.4 nozzle.json").read_text(encoding="utf-8"))
+            self.assertEqual(k4["printer_agent"], "anycubic")
+            self.assertEqual(k4["host_type"], "octoprint")
+            self.assertFalse(orig_marker.exists())
+
+            # Uninstall and verify cleanup + backup restore
+            r2 = self._run_linux_uninstaller("--orca-data-dir", str(fake_orca))
+            self.assertEqual(r2.returncode, 0, f"Uninstall failed: {r2.stdout}\n{r2.stderr}")
+            self.assertFalse(plug_dir.exists())
+            self.assertFalse((fake_orca / "orca_plugins" / "anycubic_oauth_bridge.py").exists())
+            self.assertEqual(orig_json.read_text(encoding="utf-8"), '{"version":"old"}')
+            self.assertEqual(orig_marker.read_text(encoding="utf-8"), "stock")
+            self.assertFalse((fake_orca / "system" / "Anycubic" / "machine").exists())
+            self.assertEqual(conf.read_text(encoding="utf-8"), orig_conf)
+            self.assertFalse((fake_orca / "anycubic_plugin_backup").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux installer")
+    def test_linux_update_keeps_cloud_sign_in_and_reset_settings(self):
+        new_key = WHEEL_PATH.name[: -len(".whl")]
+
+        def entry(version, token, prefix="anycubic_orca_plugin-"):
+            return {
+                "plugin_key": f"{prefix}{version}-py3-none-any",
+                "plugin_version": version,
+                "capability": "Agent",
+                "capability_type": "printer-connection",
+                "cap_config": {"cloud_token": token, "name": "Ż <S1> & 'x'", "list": []},
+            }
+
+        other = entry("1.0", "other", prefix="some_other_plugin-")
+        cases = [
+            ("2.0.9", [entry("2.0.10", "newer"), other, entry("2.0.9", "installed")], "installed"),
+            (None, [entry("2.0.8", "old"), entry("2.0.10", "newest"), other, entry("2.0.9", "mid")], "newest"),
+            (new_key.split("-")[1], [entry(new_key.split("-")[1], "same"), other], "same"),
+        ]
+        for installed, entries, expected in cases:
+            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td) / "OrcaSlicer"
+                plugins = root / "orca_plugins"
+                plugins.mkdir(parents=True)
+                if installed:
+                    (plugins / f"anycubic_orca_plugin-{installed}-py3-none-any.whl").mkdir()
+                cfg = plugins / "config.json"
+                cfg.write_text(json.dumps({"config": entries}, ensure_ascii=False), encoding="utf-8")
+                res = self._run_linux_installer("--orca-data-dir", str(root), "--skip-profiles")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                after = json.loads(cfg.read_text(encoding="utf-8"))["config"]
+                source = next(e for e in entries if e["cap_config"]["cloud_token"] == expected)
+                want = {**source, "plugin_key": new_key}
+                self.assertEqual(len(after), 2)
+                self.assertIn(other, after)
+                self.assertIn(want, after)
+
+        # Verify --reset-settings and RESET_SETTINGS_OLDER_THAN
+        with tempfile.TemporaryDirectory() as td:
+            pkg = pathlib.Path(td) / "pkg"
+            (pkg / "dist").mkdir(parents=True)
+            for rel in (f"dist/{WHEEL_PATH.name}", "anycubic_oauth_bridge.py"):
+                (pkg / rel).write_bytes((ROOT / rel).read_bytes())
+            script = (ROOT / "install_linux.py").read_text(encoding="utf-8")
+            line = 'RESET_SETTINGS_OLDER_THAN = ""'
+            self.assertEqual(script.count(line), 1)
+            current = new_key.split("-")[1]
+            reset_cases = [
+                ("2.0.10", [], "2.0.9", False),
+                ("2.0.10", [], "2.0.10", True),
+                ("2.0.10", [], "2.0.11", True),
+                ("", ["--reset-settings"], "2.0.11", False),
+                ("", ["--reset-settings"], current, False),
+            ]
+            for i, (limit, extra, version, kept) in enumerate(reset_cases):
+                with self.subTest(limit=limit, extra=extra, version=version):
+                    inst = pkg / "install_linux.py"
+                    inst.write_text(script.replace(line, f'RESET_SETTINGS_OLDER_THAN = "{limit}"'), encoding="utf-8")
+                    cfg = pathlib.Path(td) / f"orca{i}" / "orca_plugins" / "config.json"
+                    cfg.parent.mkdir(parents=True)
+                    cfg.write_text(json.dumps({"config": [entry(version, "t"), other]}), encoding="utf-8")
+                    res = subprocess.run(
+                        [sys.executable, str(inst), "--force", "--skip-profiles", "--orca-data-dir", str(cfg.parent.parent), *extra],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    after = json.loads(cfg.read_text(encoding="utf-8"))["config"]
+                    self.assertIn(other, after)
+                    self.assertEqual(len(after), 2 if kept else 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux XDG URI handlers")
+    def test_linux_uri_handler_backup_restore_and_third_party_preservation(self):
+        import install_linux
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            fake_orca = base / "OrcaSlicer"
+            xdg_cfg = base / "xdg_config"
+            xdg_data = base / "xdg_data"
+            xdg_cfg.mkdir()
+            xdg_data.mkdir()
+
+            # Pre-existing acnext handler + unrelated MIME entry; acnextcn is absent
+            mimeapps = xdg_cfg / "mimeapps.list"
+            mimeapps.write_text(
+                "[Default Applications]\n"
+                "text/html=firefox.desktop\n"
+                "x-scheme-handler/acnext=anycubic-slicer-next.desktop\n"
+                "\n"
+                "[Added Associations]\n"
+                "text/plain=gedit.desktop;\n",
+                encoding="utf-8",
+            )
+
+            # Install 3 times -> idempotent and preserves original backup
+            for _ in range(3):
+                r = self._run_linux_installer(
+                    "--orca-data-dir", str(fake_orca),
+                    "--skip-profiles",
+                    "--xdg-config-home", str(xdg_cfg),
+                    "--xdg-data-home", str(xdg_data),
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(
+                    install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnext"),
+                    "anycubic-orca-oauth-bridge.desktop",
+                )
+                self.assertEqual(
+                    install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnextcn"),
+                    "anycubic-orca-oauth-bridge.desktop",
+                )
+
+            desktop_file = xdg_data / "applications" / "anycubic-orca-oauth-bridge.desktop"
+            self.assertTrue(desktop_file.is_file())
+            desktop_text = desktop_file.read_text(encoding="utf-8")
+            self.assertIn("anycubic_oauth_bridge.py", desktop_text)
+            self.assertIn("%u", desktop_text)
+
+            # Backup records original acnext handler and absent acnextcn
+            bak_acnext = json.loads((fake_orca / "anycubic_plugin_backup" / "uri_acnext.json").read_text(encoding="utf-8"))
+            self.assertTrue(bak_acnext["had_mimeapps_entry"])
+            self.assertEqual(bak_acnext["prev_handler"], "anycubic-slicer-next.desktop")
+            bak_cn = json.loads((fake_orca / "anycubic_plugin_backup" / "uri_acnextcn.json").read_text(encoding="utf-8"))
+            self.assertFalse(bak_cn["had_mimeapps_entry"])
+
+            # Uninstall restores acnext, removes acnextcn & .desktop, keeps unrelated entries
+            r = self._run_linux_uninstaller(
+                "--orca-data-dir", str(fake_orca),
+                "--skip-profiles",
+                "--xdg-config-home", str(xdg_cfg),
+                "--xdg-data-home", str(xdg_data),
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(
+                install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnext"),
+                "anycubic-slicer-next.desktop",
+            )
+            self.assertIsNone(install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnextcn"))
+            self.assertEqual(
+                install_linux._read_mimeapps_default(mimeapps, "text/html"),
+                "firefox.desktop",
+            )
+            self.assertIn("[Added Associations]", mimeapps.read_text(encoding="utf-8"))
+            self.assertFalse(desktop_file.exists())
+
+            # Second uninstall is a harmless no-op
+            r2 = self._run_linux_uninstaller(
+                "--orca-data-dir", str(fake_orca),
+                "--skip-profiles",
+                "--xdg-config-home", str(xdg_cfg),
+                "--xdg-data-home", str(xdg_data),
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertEqual(
+                install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnext"),
+                "anycubic-slicer-next.desktop",
+            )
+
+            # Third-party change after install must be left untouched on uninstall
+            self._run_linux_installer(
+                "--orca-data-dir", str(fake_orca),
+                "--skip-profiles",
+                "--xdg-config-home", str(xdg_cfg),
+                "--xdg-data-home", str(xdg_data),
+            )
+            install_linux._write_mimeapps_default(mimeapps, "x-scheme-handler/acnext", "third-party.desktop")
+            self._run_linux_uninstaller(
+                "--orca-data-dir", str(fake_orca),
+                "--skip-profiles",
+                "--xdg-config-home", str(xdg_cfg),
+                "--xdg-data-home", str(xdg_data),
+            )
+            self.assertEqual(
+                install_linux._read_mimeapps_default(mimeapps, "x-scheme-handler/acnext"),
+                "third-party.desktop",
+            )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OAuth bridge")
+    def test_linux_oauth_bridge_delivers_and_forwards(self):
+        import os
+        import time
+        import anycubic_oauth_bridge
+        from anycubic_orca_plugin.cloud import OAuthCallbackServer
+
+        received = []
+        srv = OAuthCallbackServer(
+            expected_state="ac_slicer_next",
+            on_code=lambda raw: received.append(raw),
+            port=0,
+            timeout_sec=10.0,
+        )
+        port = srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = pathlib.Path(td)
+                backup_dir = base / "backup"
+                backup_dir.mkdir()
+                xdg_data = base / "xdg_data"
+                apps_dir = xdg_data / "applications"
+                apps_dir.mkdir(parents=True)
+
+                # Create a mock previous handler script + .desktop entry
+                out_file = base / "forwarded.txt"
+                mock_handler = base / "prev handler.sh"
+                mock_handler.write_text(f'#!/usr/bin/env sh\nprintf "%s" "$1" > "{out_file}"\n', encoding="utf-8")
+                mock_handler.chmod(0o755)
+                (apps_dir / "prev-app.desktop").write_text(
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Prev App\n"
+                    f'Exec="{mock_handler}" %u\n',
+                    encoding="utf-8",
+                )
+                (backup_dir / "uri_acnext.json").write_text(
+                    json.dumps({"scheme": "acnext", "prev_handler": "prev-app.desktop"}),
+                    encoding="utf-8",
+                )
+
+                # 1. Login callback delivered to OrcaSlicer listener -> NOT forwarded
+                cb_url = f"http://127.0.0.1:{port}/callback"
+                login_uri = "acnext://login?code=LIN_CODE_42&state=ac_slicer_next"
+                rc = anycubic_oauth_bridge.main(["--backup-dir", str(backup_dir), "--callback-url", cb_url, login_uri])
+                self.assertEqual(rc, 0)
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not received:
+                    time.sleep(0.02)
+                self.assertEqual(received, [login_uri])
+                self.assertFalse(out_file.exists())
+
+                # 2. Non-login URI forwarded to previous .desktop handler (with spaces in path)
+                other_uri = "acnext://open?model=123"
+                with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg_data)}):
+                    rc2 = anycubic_oauth_bridge.main(["--backup-dir", str(backup_dir), "--callback-url", cb_url, other_uri])
+                self.assertEqual(rc2, 0)
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not out_file.is_file():
+                    time.sleep(0.02)
+                self.assertTrue(out_file.is_file())
+                self.assertEqual(out_file.read_text(encoding="utf-8"), other_uri)
+        finally:
+            srv.stop()
+
+    def test_linux_release_tarball_contents_and_modes(self):
+        import tarfile
+        import build_wheel
+
+        tar_path = ROOT / "dist" / f"AnycubicOrcaPlugin-{build_wheel.VERSION}-linux.tar.gz"
+        if not tar_path.is_file():
+            whl = build_wheel.build_wheel()
+            tar_path = build_wheel.build_linux_release_tarball(whl)
+        self.assertTrue(tar_path.is_file())
+
+        top = f"AnycubicOrcaPlugin-{build_wheel.VERSION}-linux"
+        with tarfile.open(tar_path, "r:gz") as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            for name in build_wheel.LINUX_RELEASE_FILES:
+                key = f"{top}/{name}"
+                self.assertIn(key, members)
+                if name in build_wheel.LINUX_EXECUTABLE_FILES:
+                    self.assertEqual(members[key].mode & 0o777, 0o755, f"{name} must be executable")
+            self.assertIn(f"{top}/dist/{WHEEL_PATH.name}", members)
+            self.assertIn(f"{top}/profiles/Anycubic.json", members)
 
 
 if __name__ == "__main__":

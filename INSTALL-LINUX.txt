@@ -1,0 +1,51 @@
+Anycubic OrcaSlicer Plugin 2.0.14 - installation guide (Linux)
+==============================================================
+
+Requirements:
+- OrcaSlicer 2.5.3 or newer (with Python plugin support), AppImage, native
+  package, or Flatpak.
+- Python 3 (standard on Linux desktops).
+
+INSTALL
+1. Close OrcaSlicer.
+2. Extract the archive to any folder:
+     tar -xzf AnycubicOrcaPlugin-2.0.14-linux.tar.gz
+     cd AnycubicOrcaPlugin-2.0.14-linux
+3. Run the installer:
+     ./install-linux.sh
+   (If you use the Flatpak version alongside a native/AppImage install, pass
+   `./install-linux.sh --flatpak`, or pass `--orca-data-dir <folder>` for a
+   custom data directory.)
+4. Start OrcaSlicer and accept the plugin permission prompt.
+5. Select an Anycubic printer (e.g. Kobra S1 / S1 Max / Kobra 3 / Kobra 4 / Kobra X).
+6. Open the "Anycubic Workbench" tab:
+   - Cloud: click "Sign In with Browser" and sign in to your Anycubic account.
+     When the browser asks to open the Anycubic link, click "Open" / "Allow".
+     The sign-in completes automatically in OrcaSlicer.
+   - LAN: enable LAN Mode on the printer, then click "Scan LAN (SSDP)" or enter its IP.
+
+What the installer does:
+- detects your OrcaSlicer data folder (~/.config/OrcaSlicer, or the Flatpak
+  folder ~/.var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer)
+- copies the plugin to <OrcaDataDir>/orca_plugins/
+- registers the acnext:// and acnextcn:// link handler via
+  ~/.local/share/applications/anycubic-orca-oauth-bridge.desktop and
+  ~/.config/mimeapps.list; this is what makes Anycubic Cloud sign-in work
+- installs the Anycubic printer profiles and enables printer agents in OrcaSlicer
+- on the FIRST install it backs up the previous settings (URI handler, profiles,
+  OrcaSlicer.conf). Reinstalling or updating never overwrites that backup.
+- when updating it keeps the plugin settings and the Anycubic Cloud sign-in
+  (to start with empty settings run: ./install-linux.sh --reset-settings)
+
+If AnycubicSlicer Next (or another acnext:// handler) is installed it keeps
+working: acnext:// links that are not meant for OrcaSlicer are passed on to it.
+
+UNINSTALL
+1. Close OrcaSlicer.
+2. Run:
+     ./uninstall-linux.sh
+   (Pass `--flatpak` or `--orca-data-dir <folder>` if you used that option
+   when installing.)
+   The plugin is removed and the URI handler, profiles and settings are restored
+   to their state from before the first install. The saved Anycubic Cloud
+   session is deleted as well.

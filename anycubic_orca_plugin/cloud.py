@@ -133,6 +133,30 @@ def browser_launcher_executable() -> str:
     return "xdg-open"
 
 
+_APPIMAGE_SCRUB_ENV_VARS = (
+    "APPIMAGE",
+    "APPDIR",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "UNION_PRELOAD",
+    "PYTHONHOME",
+    "PYTHONPATH",
+)
+
+
+def _linux_browser_env() -> Optional[Dict[str, str]]:
+    """Return a clean environment for xdg-open when running inside a Linux AppImage."""
+    if not os.environ.get("APPIMAGE"):
+        return None
+    env = dict(os.environ)
+    orig_ld = env.get("ORIG_LD_LIBRARY_PATH")
+    for key in _APPIMAGE_SCRUB_ENV_VARS:
+        env.pop(key, None)
+    if orig_ld:
+        env["LD_LIBRARY_PATH"] = orig_ld
+    return env
+
+
 def open_url_in_browser(url: str) -> None:
     """Open an http(s) URL in the user's default system browser."""
     clean = (url or "").strip()
@@ -143,8 +167,11 @@ def open_url_in_browser(url: str) -> None:
         # Quote executable so OrcaSlicer's PluginAuditManager grants the executable once
         # instead of prompting for every unique command line.
         subprocess.Popen(f'"{exe}" url.dll,FileProtocolHandler "{clean}"', executable=exe)
+    elif sys.platform == "darwin":
+        subprocess.Popen([exe, clean], executable=exe, start_new_session=True)
     else:
-        subprocess.Popen([exe, clean], executable=exe)
+        env = _linux_browser_env()
+        subprocess.Popen([exe, clean], executable=exe, env=env, start_new_session=True)
 
 
 class OAuthCallbackServer:
