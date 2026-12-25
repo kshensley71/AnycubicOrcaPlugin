@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -200,19 +201,22 @@ def build_linux_release_tarball(whl: pathlib.Path) -> pathlib.Path:
     top = f"AnycubicOrcaPlugin-{VERSION}-linux"
     tar_path = ROOT / "dist" / f"{top}.tar.gz"
 
-    def _add_file(tf: tarfile.TarFile, src: pathlib.Path, arcname: str, executable: bool = False) -> None:
+    def _add_file(tf: tarfile.TarFile, src: pathlib.Path, arcname: str, executable: bool = False, force_lf: bool = False) -> None:
+        data = src.read_bytes()
+        if force_lf and b"\r\n" in data:
+            data = data.replace(b"\r\n", b"\n")
         info = tf.gettarinfo(str(src), arcname=arcname)
+        info.size = len(data)
         info.uid = 0
         info.gid = 0
         info.uname = ""
         info.gname = ""
         info.mode = 0o755 if executable else 0o644
-        with src.open("rb") as fh:
-            tf.addfile(info, fh)
+        tf.addfile(info, io.BytesIO(data))
 
     with tarfile.open(tar_path, "w:gz") as tf:
         for name in LINUX_RELEASE_FILES:
-            _add_file(tf, ROOT / name, f"{top}/{name}", executable=(name in LINUX_EXECUTABLE_FILES))
+            _add_file(tf, ROOT / name, f"{top}/{name}", executable=(name in LINUX_EXECUTABLE_FILES), force_lf=True)
         _add_file(tf, whl, f"{top}/dist/{whl.name}", executable=False)
         for path in sorted((ROOT / "profiles").rglob("*")):
             if path.is_file():

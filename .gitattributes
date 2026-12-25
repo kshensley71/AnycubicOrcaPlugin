@@ -3,5 +3,9 @@
 *.bat text eol=crlf
 *.vbs text eol=crlf
 *.txt text eol=crlf
+INSTALL-LINUX.txt text eol=lf
+*.sh text eol=lf
+install_linux.py text eol=lf
+anycubic_oauth_bridge.py text eol=lf
 *.stl binary
 *.png binary
